@@ -172,6 +172,30 @@ These screenshots were captured before the 2026 modernization and have not been 
 | --- | --- |
 | ![Alert Panel](docs/screenshots/alarm-panel-pinned.png) | ![High-Power Alert](docs/screenshots/alarm-high-power-engines.png) |
 
+## Roadmap
+
+Planned expansions. Neither has been started.
+
+| Status | Expansion | Goal |
+| --- | --- | --- |
+| Pending | Real flight dynamics engine | Drive engine and flight readings from validated physics instead of the simplified in-house model |
+| Pending | Full alert logic test coverage | Pin every threshold in the [Alert Logic](#alert-logic) table with automated boundary tests |
+
+### Real flight dynamics engine
+
+[JSBSim](https://github.com/JSBSim-Team/jsbsim) is an open-source flight dynamics model used in research and in simulators such as FlightGear. It is written in C++ and can run headless, so it cannot replace `src/domain` directly in the browser. A practical first step:
+
+1. Run JSBSim headless through its [Python package](https://pypi.org/project/jsbsim/) with a multi-engine turbofan model.
+2. Record reference runs for the same throttle and altitude profiles that `npm run simulate` produces.
+3. Compare N1, thrust, fuel flow and speed against the current model, document the gaps, and tune `src/domain/engine` and `src/domain/flight` where it diverges.
+4. Later, evaluate streaming live JSBSim output to the console through its socket output as an optional "physics backend".
+
+References: [JSBSim documentation](https://jsbsim-team.github.io/jsbsim/), [JSBSim reference manual](https://jsbsim-team.github.io/jsbsim-reference-manual/).
+
+### Full alert logic test coverage
+
+`tests/domain/alerts.test.js` already covers nominal quiet, warning priority, gear transit suppression and alert transitions. The next step is one test per alert in the table, checking both sides of each limit (for example 760 C and 761 C for EGT Critical), plus a [fast-check](https://fast-check.dev/) property that any engine above 760 C always raises the master warning. Both [Vitest](https://vitest.dev/) and fast-check are already dev dependencies, so no new tooling is required.
+
 ## License and Attribution
 
 Source code is released under the [MIT License](LICENSE). The engine model is loosely based on publicly known characteristics of the Pratt & Whitney TF33 / JT3D family and is not affiliated with or endorsed by any manufacturer.
