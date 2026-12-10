@@ -174,27 +174,179 @@ These screenshots were captured before the 2026 modernization and have not been 
 
 ## Roadmap
 
-Planned expansions. Neither has been started.
+The expansions below are **pending**: none has been started. Each is written as a self-contained brief that an autonomous coding agent can execute end to end, with explicit constraints, deliverables and acceptance criteria. A human reader can treat it as a design document.
 
-| Status | Expansion | Goal |
+| Status | Expansion | One-line goal |
 | --- | --- | --- |
-| Pending | Real flight dynamics engine | Drive engine and flight readings from validated physics instead of the simplified in-house model |
-| Pending | Full alert logic test coverage | Pin every threshold in the [Alert Logic](#alert-logic) table with automated boundary tests |
+| Pending | [1. Real physics provider (JSBSim)](#expansion-1-wire-the-console-to-a-real-physics-provider-jsbsim) | Drive the console from an open-source flight dynamics model instead of only the in-house approximation |
+| Pending | [2. Full alert logic test coverage](#expansion-2-full-alert-logic-test-coverage) | Pin every threshold in the [Alert Logic](#alert-logic) table with boundary tests |
+| Pending | [3. Possibilities unlocked](#expansion-3-possibilities-unlocked-by-the-provider-layer) | Features that become possible once the provider layer exists |
 
-### Real flight dynamics engine
+---
 
-[JSBSim](https://github.com/JSBSim-Team/jsbsim) is an open-source flight dynamics model used in research and in simulators such as FlightGear. It is written in C++ and can run headless, so it cannot replace `src/domain` directly in the browser. A practical first step:
+### Expansion 1: Wire the console to a real physics provider (JSBSim)
 
-1. Run JSBSim headless through its [Python package](https://pypi.org/project/jsbsim/) with a multi-engine turbofan model.
-2. Record reference runs for the same throttle and altitude profiles that `npm run simulate` produces.
-3. Compare N1, thrust, fuel flow and speed against the current model, document the gaps, and tune `src/domain/engine` and `src/domain/flight` where it diverges.
-4. Later, evaluate streaming live JSBSim output to the console through its socket output as an optional "physics backend".
+![Physics provider architecture](docs/images/physics-provider-architecture.svg)
 
-References: [JSBSim documentation](https://jsbsim-team.github.io/jsbsim/), [JSBSim reference manual](https://jsbsim-team.github.io/jsbsim-reference-manual/).
+> **Agent brief.** You are extending EngineSyncConsole so that its engine and flight values can come from [JSBSim](https://github.com/JSBSim-Team/jsbsim), an open-source flight dynamics model, through a pluggable **PhysicsProvider** layer. Work in the phases below, in order. Do not start a phase until the previous phase's acceptance criteria pass. Never remove or weaken the in-house model: it stays the default.
 
-### Full alert logic test coverage
+#### 1.1 Objective
 
-`tests/domain/alerts.test.js` already covers nominal quiet, warning priority, gear transit suppression and alert transitions. The next step is one test per alert in the table, checking both sides of each limit (for example 760 C and 761 C for EGT Critical), plus a [fast-check](https://fast-check.dev/) property that any engine above 760 C always raises the master warning. Both [Vitest](https://vitest.dev/) and fast-check are already dev dependencies, so no new tooling is required.
+- **Primary:** introduce a `PhysicsProvider` contract with three implementations: `InHouseProvider` (default, wraps today's `src/domain`), `JsbsimReplayProvider` (plays recorded JSBSim runs) and `JsbsimLiveProvider` (development only, streams a running JSBSim).
+- **Secondary:** use JSBSim reference runs to measure and document how far the in-house model is from a physics-based one, and calibrate it where that is justified.
+- **Non-goal:** certified or training-grade fidelity. The [operational use disclaimer](#enginesyncconsole) still applies.
+
+#### 1.2 Verified facts (checked 10 Dec 2026)
+
+These were verified by running JSBSim, not taken from memory. Re-verify them in Phase 0 because versions change.
+
+- **Package:** `pip install jsbsim` installs JSBSim **1.3.3** with Python bindings ([PyPI](https://pypi.org/project/jsbsim/), [Python API](https://jsbsim-team.github.io/jsbsim/python/FGFDMExec.html)).
+- **Bundled aircraft:** includes `B747` (4 turbofans, the closest match to this project), `XB-70` (6 engines), `737`, `787-8`, `A320`, `MD11` and others. **There is no bundled eight-engine model.**
+- **Default time step:** 1/120 s (0.00833 s). The console ticks at 0.5 s, so the provider must run 60 JSBSim frames per console tick.
+- **Trim works:** after `fdm['simulation/do_simple_trim'] = 1` at 34,000 ft and 280 KCAS, the B747 held 34,012 ft and 279.8 KCAS after 30 s. **Without trim the aircraft dived roughly 7,700 ft in 30 s**, so always trim before recording.
+- **Engine properties that exist** (per engine `i`): `propulsion/engine[i]/n1`, `/n2`, `/thrust-lbs`, `/fuel-flow-rate-pps`, `/seized`, `/stalled`, `/bleed-factor`, `/set-running`, plus `fcs/throttle-cmd-norm[i]`, `propulsion/tank[k]/contents-lbs`, `propulsion/cutoff_cmd`, `propulsion/starter_cmd`.
+- **Engine properties that do not exist:** the turbine model has internal EGT, EPR and oil accessors in C++ ([FGTurbine](https://jsbsim-team.github.io/jsbsim/classJSBSim_1_1FGTurbine.html)), but **they are not published as properties** for the B747. EGT, EPR, oil pressure and oil temperature must therefore keep coming from `deriveEngineOutputs()` in `src/domain/engine/engineModel.js`, fed with the provider's N1 and N2.
+- **Spool response differs by about 3x:** in a trimmed B747, a throttle step from 0.76 to 1.0 took N1 from 83.1% to 100% with a 63% rise time of **1.6 s**. The in-house model uses a 5.4 s N1 time constant on the way up. Neither value is validated against TF33 data, so **do not simply copy JSBSim's value**; record the gap and decide with published engine data.
+
+Probe used for the facts above:
+
+```python
+import jsbsim
+
+fdm = jsbsim.FGFDMExec(None)
+fdm.set_debug_level(0)
+fdm.load_model('B747')
+fdm['ic/h-sl-ft'] = 34000
+fdm['ic/vc-kts'] = 280
+fdm['ic/gamma-deg'] = 0
+fdm['ic/psi-true-deg'] = 90
+fdm.run_ic()
+fdm['propulsion/set-running'] = -1      # start all engines
+fdm['simulation/do_simple_trim'] = 1    # trim for level flight
+for _ in range(int(30 / fdm.get_delta_t())):
+    fdm.run()
+print(fdm['propulsion/engine[0]/n1'], fdm['velocities/vc-kts'], fdm['position/h-sl-ft'])
+print(fdm.query_property_catalog('engine'))  # list available engine properties
+```
+
+#### 1.3 Hard constraints
+
+1. **The in-house model remains the default** and keeps every existing test green. A provider is opt-in only.
+2. **Determinism is preserved.** `npm run simulate` with the same seed and arguments must produce byte-identical output with the default provider.
+3. **`src/domain` stays framework-free.** The provider contract may live in `src/domain/simulation/provider/`; anything that touches a network, a WebSocket or Python lives in `src/infrastructure/` or `scripts/`.
+4. **No runtime network in production builds.** The live provider is behind a development-only flag, and the production Content Security Policy is not relaxed. See [SECURITY.md](SECURITY.md).
+5. **JSBSim is never bundled into the browser build.** It runs as a separate Python process. JSBSim is LGPL-licensed; keep it as a separately installed dependency and record the licensing reasoning in `docs/ARCHITECTURE.md` before distributing anything that includes it.
+6. **The UI must always tell the truth about its source.** Show the active provider in the header, and raise a caution if a live provider disconnects.
+7. **Conventional commits, one logical change per commit,** with tests in the same commit as the code they cover.
+
+#### 1.4 Data contract and field mapping
+
+The provider returns exactly the state shape that `stepSimulation()` returns today (see `src/domain/simulation/simulationState.js`), so the UI does not change.
+
+| Console field | JSBSim source | Conversion and notes |
+| --- | --- | --- |
+| `throttles[i]` (0 to 100) | `fcs/throttle-cmd-norm[i]` | Divide by 100 |
+| `n1Pct[i]` | `propulsion/engine[i]/n1` | Percent, direct |
+| `n2Pct[i]` | `propulsion/engine[i]/n2` | Percent, direct |
+| `thrustLbf[i]` | `propulsion/engine[i]/thrust-lbs` | Direct |
+| `fuelFlow[i]` (lb/h) | `propulsion/engine[i]/fuel-flow-rate-pps` | Multiply by 3600 |
+| `airspeedKt` | `velocities/vc-kts` | Calibrated airspeed; the in-house model does not distinguish, so document the choice |
+| `altitudeFt` | `position/h-sl-ft` | Direct |
+| `headingDeg` | `attitude/psi-deg` | Normalize to 0 to 360 |
+| `verticalSpeedFpm` | `velocities/h-dot-fps` | Multiply by 60 |
+| `tankQty` | `propulsion/tank[k]/contents-lbs` | Model-specific tank layout; map onto `fwd`, `aft`, `leftWing`, `rightWing` and document the mapping |
+| `egt`, `epr`, `oilPressure`, `oilTemp` | **Not available** | Derive in-house with `deriveEngineOutputs()` from the provider's N1 and N2 |
+| Fault injection | `propulsion/engine[i]/bleed-factor`, `/seized`, `propulsion/cutoff_cmd` | Choose one, explain the choice, and test it |
+| Engine count | B747 has 4, console has 8 | Phase 1 to 3: drive console engines `2k` and `2k+1` from JSBSim engine `k`, average their throttles, and label this as paired mode in the UI. Phase 4 removes pairing |
+
+#### 1.5 Phased plan
+
+##### Phase 0: Discovery (no product code)
+
+- Pin the JSBSim version in `scripts/jsbsim/requirements.txt`.
+- Dump the B747 property catalog to `docs/jsbsim/property-catalog-b747.txt`.
+- Re-verify every fact in section 1.2 and update it if anything changed.
+- **Accept when:** the catalog file is committed and section 1.2 matches it.
+
+##### Phase 1: Offline reference harness
+
+- Write `scripts/jsbsim/record_reference.py`: trim, apply a scripted throttle profile, sample every 0.5 s, and write `reports/jsbsim/<scenario>.json` in the console's state shape.
+- Scenarios: steady cruise, throttle step up, throttle step down, single-engine cutoff, and long cruise fuel burn. Mirror the arguments of `npm run simulate`.
+- **Accept when:** running the script twice produces identical JSON, and each file passes a JSON schema check in Vitest.
+
+##### Phase 2: Comparison and calibration
+
+- Write `scripts/jsbsim/compare.js`: for each scenario, report RMSE per field, steady-state error and 63% rise time, and write `reports/jsbsim/COMPARISON.md`.
+- Add Vitest tests that read the committed fixtures, so a regression in either model is caught in CI without needing Python.
+- Calibrate in-house constants only where published data supports the change, and record every change with its source in `docs/ARCHITECTURE.md`.
+- **Accept when:** the report exists, CI stays green without Python installed, and every constant change has a cited source.
+
+##### Phase 3: Provider layer and replay
+
+- Add the `PhysicsProvider` contract and `InHouseProvider`, and route `stepSimulation` callers through it with no change in behavior.
+- Add `JsbsimReplayProvider`, selected with `?provider=replay&scenario=<name>`, validated as strictly as `seed` is today.
+- Show the active provider in the header.
+- **Accept when:** all existing tests pass unchanged, the default output is byte-identical, and replay renders each scenario in the browser.
+
+##### Phase 4: Live bridge (development only)
+
+- Write `scripts/jsbsim/bridge.py`: a WebSocket server bound to `127.0.0.1` that receives throttle and control messages, advances JSBSim 60 frames per 0.5 s tick, and streams state at 10 to 20 Hz.
+- Add `JsbsimLiveProvider` in `src/infrastructure/`, enabled only in `npm run dev` with `?provider=jsbsim`.
+- On disconnect, fall back to `InHouseProvider` from the last good state and raise a **PHYSICS SOURCE LOST** caution.
+- **Accept when:** the console flies from live JSBSim data, survives a killed bridge with a visible caution, and the production build contains no WebSocket code path.
+
+##### Phase 5: Eight-engine TF33-class aircraft model
+
+- Author a JSBSim aircraft and engine XML with eight turbofans, based on publicly documented TF33 and B-52-class figures, with a source for every number.
+- Remove paired mode when this model is active.
+- **Accept when:** the model trims at cruise, each engine responds independently, and the sources are listed in `docs/jsbsim/MODEL_SOURCES.md`.
+
+#### 1.6 Definition of done
+
+- [ ] The default provider is unchanged, and all existing tests and the headless runner are byte-identical
+- [ ] Replay and live providers are selectable, validated and labeled in the UI
+- [ ] Comparison report committed, and fixture tests run in CI without Python
+- [ ] Disconnect fallback tested, with a visible caution
+- [ ] README, `docs/ARCHITECTURE.md`, `SECURITY.md` and `CHANGELOG.md` updated
+- [ ] No production CSP relaxation and no new runtime network access
+
+#### 1.7 References
+
+- [JSBSim repository](https://github.com/JSBSim-Team/jsbsim)
+- [JSBSim documentation](https://jsbsim-team.github.io/jsbsim/) and [Python `FGFDMExec` API](https://jsbsim-team.github.io/jsbsim/python/FGFDMExec.html)
+- [`FGTurbine` class reference](https://jsbsim-team.github.io/jsbsim/classJSBSim_1_1FGTurbine.html), which explains which engine values exist internally
+- [JSBSim on PyPI](https://pypi.org/project/jsbsim/)
+- [JSBSim Python examples (hello world)](https://agodemar.github.io/jsbsim-python-examples/notebooks/01_jsbsim_hello_world.html)
+- [JSBSim engine configuration (FlightGear wiki)](https://wiki.flightgear.org/JSBSim_Engines)
+
+---
+
+### Expansion 2: Full alert logic test coverage
+
+> **Agent brief.** Make every row of the [Alert Logic](#alert-logic) table provably correct at its boundary.
+
+- **Current state:** `tests/domain/alerts.test.js` covers nominal quiet, warning priority over cautions, gear transit suppression, alert transitions and unique identifiers.
+- **Task:** add one test per alert that checks both sides of its limit. Comparisons are strict, so for example `EGT Critical` must not fire at 760 C and must fire at 761 C (`src/domain/alerts/alertRules.js` uses `>`).
+- **Property tests:** with [fast-check](https://fast-check.dev/), assert that any engine above 760 C always raises the master warning, and that no alert fires for states generated inside all limits.
+- **Known gaps to encode as tests, not to fix silently:** `Electrical Bus Low` cannot fire today and `Gear Unsafe` has no failure model. Write tests that document the current behavior and link to the limitation in `docs/ARCHITECTURE.md`.
+- **Tooling:** [Vitest](https://vitest.dev/) and fast-check are already dev dependencies, so add nothing new.
+- **Accept when:** every alert in the table has a boundary test, `npm run test:report` is regenerated, and CI is green.
+
+---
+
+### Expansion 3: Possibilities unlocked by the provider layer
+
+Once the console has a provider contract and a physics-based source, these become possible:
+
+- **Validated envelopes:** compare climb, cruise and fuel burn against a physics model instead of hand-tuned curves, and show the deviation live.
+- **Realistic failures:** flameout, seized engine and fuel starvation from real tank contents, using JSBSim's `seized`, `stalled` and `cutoff_cmd`, instead of only a fixed 0.86 health factor.
+- **Swappable providers:** the same contract can later wrap other simulators, for example [FlightGear](https://www.flightgear.org/), which uses JSBSim, or a commercial simulator's data output, without touching the UI.
+- **Hardware in the loop:** drive the eight throttles from a physical throttle quadrant through the browser's [Gamepad API](https://developer.mozilla.org/en-US/docs/Web/API/Gamepad_API) or [WebHID](https://developer.mozilla.org/en-US/docs/Web/API/WebHID_API).
+- **Record and replay for analysis:** store provider runs in the optional SQLite schema in `db/schema.sql` and compare sessions over time.
+- **Scripted training scenarios:** JSBSim script files can schedule events such as an engine failure at a given time, which turns the console into a repeatable scenario trainer for learning purposes.
+- **Explainable alerts:** a rule layer that records which explicit condition fired each alert and why, so every caution can be traced back to its threshold and input values.
+- **Telemetry anomaly detection:** use the existing statistics module in `src/domain/math/` to learn a baseline per engine and flag drift before a hard threshold is reached.
+- **Instructor station:** a second browser view that injects faults and watches the crew view, using the same provider stream.
 
 ## License and Attribution
 
